@@ -1735,7 +1735,15 @@ impl<'a> FurWriter<'a> {
         self.n_qsound = 19 * self.qsound_ids.len() as i32;
         self.n_nes_dpcm_ins = self.nes_dpcm_smps.len() as i32;
         self.n_nes_pcm_ins = (self.nes_pcm_smps.len() as i32 + 119) / 120;
-        self.n_huc6280_pcm_ins = self.huc6280_pcm_smps.len() as i32;
+        let n_huc_stream_smps = self
+            .huc6280_pcm_smps
+            .iter()
+            .filter(|smp| !smp.sample_map)
+            .count() as i32;
+        let n_huc_map_smps =
+            self.huc6280_pcm_smps.len() as i32 - n_huc_stream_smps;
+        self.n_huc6280_pcm_ins =
+            n_huc_stream_smps + (n_huc_map_smps + 119) / 120;
     }
 }
 
@@ -3921,7 +3929,19 @@ impl<'a> FurWriter<'a> {
                 0x03,
             );
         }
-        for (i, _smp) in self.huc6280_pcm_smps.iter().enumerate() {
+        let n_huc_stream_smps = self
+            .huc6280_pcm_smps
+            .iter()
+            .filter(|smp| !smp.sample_map)
+            .count() as i32;
+        let n_huc_map_smps =
+            self.huc6280_pcm_smps.len() as i32 - n_huc_stream_smps;
+        for (i, _smp) in self
+            .huc6280_pcm_smps
+            .iter()
+            .take(n_huc_stream_smps as usize)
+            .enumerate()
+        {
             ins_ptrs.push(b.len());
             _write_ins_pcm(
                 b,
@@ -3929,6 +3949,20 @@ impl<'a> FurWriter<'a> {
                 self.huc6280_pcm_smp_base + i as i32,
                 INS_C352,
                 None,
+            );
+        }
+        for group in 0..(n_huc_map_smps + 119) / 120 {
+            ins_ptrs.push(b.len());
+            let first =
+                self.huc6280_pcm_smp_base + n_huc_stream_smps + group * 120;
+            let maps = _maps(first, group * 120, n_huc_map_smps);
+            _write_ins_sample_map(
+                b,
+                &format!("HuC6280 PCM {:02}", group + 1),
+                0,
+                &maps,
+                INS_C352,
+                0x03,
             );
         }
         for (i, smp) in self.ymz_smps.iter().enumerate() {

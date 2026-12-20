@@ -7121,6 +7121,10 @@ impl<'a> AnalyzeState<'a> {
                 ..NoteEvent::default()
             });
         }
+        let n_huc_stream_pcm = pcm_samples
+            .iter()
+            .filter(|smp| !smp.sample_map)
+            .count() as i32;
         for hit in &pcm_hits {
             let b = at.get(&hit.chip_id).copied().unwrap_or(base);
             let ref_rate = if hit.sample_index < pcm_samples.len() {
@@ -7128,27 +7132,46 @@ impl<'a> AnalyzeState<'a> {
             } else {
                 0
             };
-            let (note, e5) = crate::model::pcm_rate_note(
-                (if hit.rate != 0 { hit.rate } else { ref_rate }) as i64,
-                ref_rate as i64,
-            );
+            let (note, e5) = if hit.sample_map {
+                let local = (hit.sample_index as i32 - n_huc_stream_pcm).max(0);
+                (60 + (local % 120), 0x80)
+            } else {
+                crate::model::pcm_rate_note(
+                    (if hit.rate != 0 { hit.rate } else { ref_rate }) as i64,
+                    ref_rate as i64,
+                )
+            };
             let ev = NoteEvent {
                 sample: hit.sample_time,
                 ch: b + hit.voice as i32,
                 on: true,
                 note,
                 ins: -1,
-                vol: 31,
+                vol: hit.vol,
                 e5,
-                pan: 0,
+                pan: hit.pan,
                 end: hit.end_time,
-                no_pan: true,
+                no_pan: hit.no_pan,
                 pcm: true,
                 ..NoteEvent::default()
             };
             self.events.push(ev);
             self.huc6280_pcm_events
                 .push((self.events.len() - 1, hit.sample_index as i32));
+            if hit.end_time != 0 && hit.end_time > hit.sample_time {
+                self.events.push(NoteEvent {
+                    sample: hit.end_time,
+                    ch: b + hit.voice as i32,
+                    on: false,
+                    note: 180,
+                    ins: -1,
+                    vol: -1,
+                    e5: 0x80,
+                    pan: 0,
+                    pcm: true,
+                    ..NoteEvent::default()
+                });
+            }
         }
         self.huc_pcm_samples = pcm_samples;
         self.huc6280_pcm_count = pcm_hits.len() as i32;
@@ -9686,8 +9709,16 @@ impl<'a> AnalyzeState<'a> {
         self.tone_base += self.nes_dpcm_samples.len() as i32;
         let nes_pcm_ins_base = self.tone_base;
         self.tone_base += (self.nes_pcm_samples.len() as i32 + NES_PCM_MAP_SLOTS - 1) / NES_PCM_MAP_SLOTS;
+        let n_huc_stream_pcm = self
+            .huc_pcm_samples
+            .iter()
+            .filter(|smp| !smp.sample_map)
+            .count() as i32;
+        let n_huc_map_pcm = self.huc_pcm_samples.len() as i32 - n_huc_stream_pcm;
+        let n_huc_pcm_ins =
+            n_huc_stream_pcm + (n_huc_map_pcm + 119) / 120;
         let huc_pcm_ins_base = self.tone_base;
-        self.tone_base += self.huc_pcm_samples.len() as i32;
+        self.tone_base += n_huc_pcm_ins;
         let _ymz_ins_base = self.tone_base;
         self.tone_base += self.ymz_audible.len() as i32;
         let multipcm_ins_base = self.tone_base;
@@ -9781,7 +9812,13 @@ impl<'a> AnalyzeState<'a> {
             self.events[*ev].ins = nes_pcm_ins_base + idx / NES_PCM_MAP_SLOTS;
         }
         for (ev, idx) in &self.huc6280_pcm_events {
-            self.events[*ev].ins = huc_pcm_ins_base + *idx;
+            if *idx < n_huc_stream_pcm {
+                self.events[*ev].ins = huc_pcm_ins_base + *idx;
+            } else {
+                let local = *idx - n_huc_stream_pcm;
+                self.events[*ev].ins =
+                    huc_pcm_ins_base + n_huc_stream_pcm + local / 120;
+            }
         }
         for (ev, idx) in &self.ssg_pcm_events {
             let _ = (ev, idx);
@@ -9813,7 +9850,7 @@ impl<'a> AnalyzeState<'a> {
             + n_ssg_pcm
             + self.nes_dpcm_samples.len() as i32
             + (self.nes_pcm_samples.len() as i32 + NES_PCM_MAP_SLOTS - 1) / NES_PCM_MAP_SLOTS
-            + self.huc_pcm_samples.len() as i32;
+            + n_huc_pcm_ins;
         for (ev, idx) in &self.ymz_events {
             self.events[*ev].ins = final_ymz_base + *idx;
         }

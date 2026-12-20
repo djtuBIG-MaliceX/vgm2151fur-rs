@@ -33,16 +33,18 @@
 //! wave macro.
 //!
 //! Direct-D/A mode turns 0x06 into a 5-bit PCM register. The DAC stream control
-//! commands (0x90-0x95) feed those 8-bit DDA levels from a type-0x05 data
-//! block; each play becomes an 8-bit sample body.
+//! commands (0x90-0x95) feed those levels from a type-0x05 data block; each
+//! play becomes an 8-bit sample body. Drivers may instead write 0x06 at audio
+//! rate while the channel is enabled (the PCE equivalent of `$4011`); those
+//! writes are resampled into bodies grouped in 120-slot sample-map instruments.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::IndexMap;
 
 use crate::parity::py_round;
 use crate::pitch::furnace_period_note;
-use crate::vgm::{DacStreamPlay, VgmFile, STREAM_C6280};
+use crate::vgm::{DacStreamPlay, VgmFile, STREAM_C6280, VGM_RATE};
 
 pub use crate::vgm::HUC6280_DEFAULT_CLOCK;
 
@@ -274,6 +276,10 @@ impl ChipState {
 
 fn is_on(st: &ChipState, voice: usize) -> bool {
     let control = st.control[voice];
+    // Direct-D/A mode is a 5-bit PCM stream, not a wavetable gate.
+    if (control & CTRL_DDA) != 0 {
+        return false;
+    }
     (control & CTRL_ENABLE) != 0 && (control & CTRL_VOLUME) > 0
 }
 
@@ -619,6 +625,13 @@ pub fn collect_huc6280(
 // ---------------------------------------------------------------------------
 // Direct-D/A PCM (DAC stream control 0x90-0x95 and direct 0x06 writes)
 
+pub const PCM_MAX_GAP: i64 = 64;
+pub const PCM_MAX_MEDIAN_DT: i64 = 16;
+pub const PCM_MIN_WRITES: usize = 8;
+pub const PCM_SPLIT_GAP: i64 = 2048;
+pub const PCM_MIN_RATE: i32 = 4000;
+pub const PCM_MAX_RATE: i32 = 32000;
+
 /// One 8-bit body converted from a stream of 5-bit DDA levels.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Huc6280PcmSample {
@@ -628,6 +641,8 @@ pub struct Huc6280PcmSample {
     pub loop_: bool,
     pub start: i64,
     pub end: i64,
+    /// Direct 0x06 streams group 120 bodies into a DIV_INS_AMIGA sample map.
+    pub sample_map: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -642,7 +657,45 @@ pub struct Huc6280PcmHit {
     /// times on the faceball rip, so it is the note's pitch, not a fixed
     /// per-body property.
     pub rate: i32,
+    /// Direct-D/A hits carry the control-volume/balance level as an effective
+    /// PCE volume (0-31) and 08xy pan; DAC-stream plays have no register state.
+    pub vol: i32,
+    pub pan: i32,
+    pub no_pan: bool,
+    pub sample_map: bool,
 }
+
+#[derive(Clone, Debug, Default)]
+struct DdaSegment {
+    chip_id: i32,
+    voice: usize,
+    start: i64,
+    vol: i32,
+    balance: i32,
+    points: Vec<(i64, i32)>,
+    end: i64,
+}
+
+#[derive(Default)]
+struct DdaChipState {
+    select: i32,
+    control: [i32; HUC6280_CHANNELS],
+    balance: [i32; HUC6280_CHANNELS],
+    dda: [i32; HUC6280_CHANNELS],
+    active: [Option<DdaSegment>; HUC6280_CHANNELS],
+}
+
+#[derive(Clone, Debug)]
+struct DdaPiece {
+    chip_id: i32,
+    voice: usize,
+    vol: i32,
+    balance: i32,
+    end: i64,
+    points: Vec<(i64, i32)>,
+}
+
+type PcmKey = (Vec<u8>, bool, bool, i32);
 
 /// 5-bit DDA level -> the 8-bit body Furnace's PCE sample path replays.
 ///
@@ -682,92 +735,401 @@ fn pcm_body(play: &DacStreamPlay, vgm: &VgmFile) -> Option<(Vec<u8>, bool)> {
     Some((body, play.loop_))
 }
 
-/// DAC-stream PCM plays (0x93 offset/length, 0x95 whole-block).
+fn _direct_dda_rate(pieces: &[&[(i64, i32)]]) -> i32 {
+    let mut gaps: Vec<i64> = Vec::new();
+    for points in pieces {
+        for i in 0..points.len().saturating_sub(1) {
+            let gap = points[i + 1].0 - points[i].0;
+            if gap > 0 && gap <= PCM_MAX_GAP {
+                gaps.push(gap);
+            }
+        }
+    }
+    if gaps.is_empty() {
+        return 0;
+    }
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for &g in &gaps {
+        *counts.entry(g).or_insert(0) += 1;
+    }
+    let mut mode = 0i64;
+    let mut best_count = 0usize;
+    for (&g, &count) in &counts {
+        if count > best_count || (count == best_count && g < mode) {
+            mode = g;
+            best_count = count;
+        }
+    }
+    if mode > PCM_MAX_MEDIAN_DT {
+        return 0;
+    }
+    let mut core: Vec<i64> = gaps
+        .iter()
+        .copied()
+        .filter(|&g| g >= mode - 1 && g <= mode + 2)
+        .collect();
+    if core.is_empty() {
+        core = gaps;
+    }
+    let mean = core.iter().sum::<i64>() as f64 / core.len() as f64;
+    if mean <= 0.0 {
+        return 0;
+    }
+    let rate = py_round(VGM_RATE as f64 / mean) as i32;
+    rate.clamp(PCM_MIN_RATE, PCM_MAX_RATE)
+}
+
+fn _resample_dda(points: &[(i64, i32)], rate: i32) -> Vec<u8> {
+    let t0 = points[0].0;
+    let t1 = points[points.len() - 1].0;
+    let span = i64::max(1, t1 - t0);
+    let frames = usize::max(
+        1,
+        py_round(span as f64 * rate as f64 / VGM_RATE as f64) as usize + 1,
+    );
+    let mut out = vec![0u8; frames];
+    let mut i = 0usize;
+    let mut cur = points[0].1;
+    let step = VGM_RATE as f64 / rate as f64;
+    for k in 0..frames {
+        let t = t0 as f64 + k as f64 * step;
+        while i + 1 < points.len() && points[i + 1].0 as f64 <= t {
+            i += 1;
+            cur = points[i].1;
+        }
+        out[k] = cur as u8;
+    }
+    out
+}
+
+fn _split_dda_pauses(points: &[(i64, i32)]) -> Vec<Vec<(i64, i32)>> {
+    let mut out: Vec<Vec<(i64, i32)>> = Vec::new();
+    let mut cur: Vec<(i64, i32)> = Vec::new();
+    let mut prev: Option<i64> = None;
+    for &point in points {
+        if let Some(last) = prev {
+            if point.0 - last > PCM_SPLIT_GAP {
+                if !cur.is_empty() {
+                    out.push(cur);
+                }
+                cur = Vec::new();
+            }
+        }
+        cur.push(point);
+        prev = Some(point.0);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn _add_pcm_sample(
+    samples: &mut Vec<Huc6280PcmSample>,
+    by_data: &mut IndexMap<PcmKey, usize>,
+    data: Vec<u8>,
+    rate: i32,
+    loop_: bool,
+    start: i64,
+    end: i64,
+    sample_map: bool,
+) -> usize {
+    let key: PcmKey = if sample_map {
+        (data.clone(), false, true, rate)
+    } else {
+        (data.clone(), loop_, false, 0)
+    };
+    if let Some(&idx) = by_data.get(&key) {
+        return idx;
+    }
+    let idx = samples.len();
+    by_data.insert(key, idx);
+    samples.push(Huc6280PcmSample {
+        name: format!("HuC6280 PCM {idx:02}"),
+        data,
+        rate,
+        loop_,
+        start,
+        end,
+        sample_map,
+    });
+    idx
+}
+
+fn _close_dda_segment(
+    st: &mut DdaChipState,
+    voice: usize,
+    t: i64,
+    segments: &mut Vec<DdaSegment>,
+) {
+    if let Some(mut seg) = st.active[voice].take() {
+        seg.end = t;
+        if !seg.points.is_empty() {
+            segments.push(seg);
+        }
+    }
+}
+
+fn _collect_direct_dda(
+    vgm: &VgmFile,
+    samples: &mut Vec<Huc6280PcmSample>,
+    by_data: &mut IndexMap<PcmKey, usize>,
+) -> Vec<Huc6280PcmHit> {
+    let mut state: IndexMap<i32, DdaChipState> = IndexMap::new();
+    let mut segments: Vec<DdaSegment> = Vec::new();
+
+    for w in &vgm.writes {
+        if w.chip != "huc6280" {
+            continue;
+        }
+        let cid = w.chip_id as i32;
+        let st = state.entry(cid).or_default();
+        let reg = w.reg & 0x7F;
+        let val = (w.val & 0xFF) as i32;
+        let t = w.sample;
+        if reg == REG_SELECT {
+            st.select = val & 0x07;
+            continue;
+        }
+        if reg == REG_GLOBAL_BALANCE || reg == REG_LFO_FREQ || reg == REG_LFO_CTRL {
+            continue;
+        }
+        let voice = st.select as usize;
+        if voice >= HUC6280_CHANNELS {
+            continue;
+        }
+        if reg == REG_CTRL {
+            let old = st.control[voice];
+            let old_on = (old & (CTRL_ENABLE | CTRL_DDA)) == (CTRL_ENABLE | CTRL_DDA)
+                && (old & CTRL_VOLUME) > 0;
+            let new_on = (val & (CTRL_ENABLE | CTRL_DDA)) == (CTRL_ENABLE | CTRL_DDA)
+                && (val & CTRL_VOLUME) > 0;
+            if old_on && !new_on {
+                _close_dda_segment(st, voice, t, &mut segments);
+            } else if new_on && !old_on {
+                if st.active[voice].is_some() {
+                    _close_dda_segment(st, voice, t, &mut segments);
+                }
+                let mut seg = DdaSegment {
+                    chip_id: cid,
+                    voice,
+                    start: t,
+                    vol: val & CTRL_VOLUME,
+                    balance: st.balance[voice],
+                    points: Vec::new(),
+                    end: 0,
+                };
+                // The DDA register keeps its previous level until a 0x06
+                // write arrives; include it so a delayed first write is still
+                // timed correctly.
+                seg.points.push((t, st.dda[voice]));
+                st.active[voice] = Some(seg);
+            }
+            st.control[voice] = val;
+        } else if reg == REG_CH_BALANCE {
+            st.balance[voice] = val;
+        } else if reg == REG_WAVE {
+            let ctrl = st.control[voice];
+            if (ctrl & CTRL_DDA) == 0 {
+                continue;
+            }
+            let level = val & 0x1F;
+            st.dda[voice] = level;
+            let on = (ctrl & (CTRL_ENABLE | CTRL_DDA)) == (CTRL_ENABLE | CTRL_DDA)
+                && (ctrl & CTRL_VOLUME) > 0;
+            if !on {
+                continue;
+            }
+            if st.active[voice].is_none() {
+                let seg = DdaSegment {
+                    chip_id: cid,
+                    voice,
+                    start: t,
+                    vol: ctrl & CTRL_VOLUME,
+                    balance: st.balance[voice],
+                    points: Vec::new(),
+                    end: 0,
+                };
+                st.active[voice] = Some(seg);
+            }
+            let seg = st.active[voice].as_mut().expect("segment exists");
+            if seg.points.last().map(|p| p.0) == Some(t) {
+                seg.points.last_mut().unwrap().1 = level;
+            } else {
+                seg.points.push((t, level));
+            }
+        }
+    }
+
+    for st in state.values_mut() {
+        for voice in 0..HUC6280_CHANNELS {
+            _close_dda_segment(st, voice, 0, &mut segments);
+        }
+    }
+    segments.sort_by_key(|seg| (seg.start, seg.chip_id, seg.voice));
+
+    let mut candidates: Vec<DdaPiece> = Vec::new();
+    for seg in segments {
+        let pieces = _split_dda_pauses(&seg.points);
+        for (i, piece) in pieces.iter().enumerate() {
+            if piece.len() < PCM_MIN_WRITES {
+                continue;
+            }
+            if _direct_dda_rate(&[piece.as_slice()]) == 0 {
+                continue;
+            }
+            let end = if i + 1 < pieces.len() {
+                pieces[i + 1][0].0
+            } else {
+                seg.end
+            };
+            candidates.push(DdaPiece {
+                chip_id: seg.chip_id,
+                voice: seg.voice,
+                vol: seg.vol,
+                balance: seg.balance,
+                end,
+                points: piece.clone(),
+            });
+        }
+    }
+
+    let mut groups: BTreeMap<(i32, usize), Vec<&[(i64, i32)]>> = BTreeMap::new();
+    for candidate in &candidates {
+        groups
+            .entry((candidate.chip_id, candidate.voice))
+            .or_default()
+            .push(candidate.points.as_slice());
+    }
+    let mut rates: BTreeMap<(i32, usize), i32> = BTreeMap::new();
+    for (key, pieces) in groups {
+        let rate = _direct_dda_rate(&pieces);
+        if rate > 0 {
+            rates.insert(key, rate);
+        }
+    }
+
+    let mut hits: Vec<Huc6280PcmHit> = Vec::new();
+    for candidate in candidates {
+        let rate = rates
+            .get(&(candidate.chip_id, candidate.voice))
+            .copied()
+            .unwrap_or(0);
+        if rate <= 0 {
+            continue;
+        }
+        let levels = _resample_dda(&candidate.points, rate);
+        let data = _dda_to_s8(&levels);
+        if data.is_empty() {
+            continue;
+        }
+        let start = candidate.points[0].0;
+        let idx = _add_pcm_sample(
+            samples,
+            by_data,
+            data,
+            rate,
+            false,
+            start,
+            candidate.end,
+            true,
+        );
+        let (vol, pan) = pce_effective(candidate.vol, candidate.balance);
+        hits.push(Huc6280PcmHit {
+            sample_time: start,
+            end_time: candidate.end,
+            sample_index: idx,
+            voice: candidate.voice,
+            chip_id: candidate.chip_id,
+            rate,
+            vol,
+            pan,
+            no_pan: false,
+            sample_map: true,
+        });
+    }
+    hits
+}
+
+/// DAC-stream PCM plays (0x93 offset/length, 0x95 whole-block) and direct
+/// 0x06 DDA writes.
 pub fn collect_huc6280_pcm(
     vgm: &VgmFile,
 ) -> (Vec<Huc6280PcmSample>, Vec<Huc6280PcmHit>, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
     let mut samples: Vec<Huc6280PcmSample> = Vec::new();
     let mut hits: Vec<Huc6280PcmHit> = Vec::new();
+    let mut by_data: IndexMap<PcmKey, usize> = IndexMap::new();
     let plays: Vec<&DacStreamPlay> = vgm
         .dac_stream_plays
         .iter()
         .filter(|p| p.chip_type == STREAM_C6280)
         .collect();
-    if plays.is_empty() {
-        return (samples, hits, warnings);
-    }
-    let readable = !vgm.huc6280_pcm.is_empty() || !vgm.huc6280_pcm_blocks.is_empty();
-    if !readable {
-        warnings.push(format!(
-            "{} HuC6280 DAC stream play(s) but no type-0x05 PCM data block; those samples are silent",
-            plays.len()
-        ));
-        return (samples, hits, warnings);
-    }
-
-    let mut by_data: IndexMap<(Vec<u8>, bool), usize> = IndexMap::new();
-    let mut unreadable = 0usize;
-    for play in plays {
-        let Some((body, loop_)) = pcm_body(play, vgm) else {
-            unreadable += 1;
-            continue;
-        };
-        if body.is_empty() {
-            unreadable += 1;
-            continue;
-        }
-        let data = _dda_to_s8(&body);
-        let key = (data.clone(), loop_);
-        let idx = match by_data.get(&key) {
-            Some(&idx) => idx,
-            None => {
-                let idx = samples.len();
-                by_data.insert(key, idx);
-                let rate = if play.rate != 0 {
+    if !plays.is_empty() {
+        let readable = !vgm.huc6280_pcm.is_empty() || !vgm.huc6280_pcm_blocks.is_empty();
+        if !readable {
+            warnings.push(format!(
+                "{} HuC6280 DAC stream play(s) but no type-0x05 PCM data block; those samples are silent",
+                plays.len()
+            ));
+        } else {
+            let mut unreadable = 0usize;
+            for play in plays {
+                let Some((body, loop_)) = pcm_body(play, vgm) else {
+                    unreadable += 1;
+                    continue;
+                };
+                if body.is_empty() {
+                    unreadable += 1;
+                    continue;
+                }
+                let data = _dda_to_s8(&body);
+                let mut rate = if play.rate != 0 {
                     play.rate as i32
                 } else {
                     16000
                 };
-                samples.push(Huc6280PcmSample {
-                    name: format!("HuC6280 PCM {idx:02}"),
+                rate = rate.max(1);
+                let idx = _add_pcm_sample(
+                    &mut samples,
+                    &mut by_data,
                     data,
-                    rate: rate.max(1),
+                    rate,
                     loop_,
-                    start: play.sample,
-                    end: play.stop_sample,
+                    play.sample,
+                    play.stop_sample,
+                    false,
+                );
+                let mut voice = (play.port & 0x07) as usize;
+                if voice >= HUC6280_CHANNELS {
+                    voice = 0;
+                }
+                let mut end = play.stop_sample;
+                if end == 0 && play.length > 0 && play.rate > 0 {
+                    end = play.sample
+                        + py_round((body.len() as f64 / play.rate as f64) * 44100.0) as i64;
+                }
+                hits.push(Huc6280PcmHit {
+                    sample_time: play.sample,
+                    end_time: end,
+                    sample_index: idx,
+                    voice,
+                    chip_id: play.chip_id as i32,
+                    rate,
+                    vol: 31,
+                    pan: 0,
+                    no_pan: true,
+                    sample_map: false,
                 });
-                idx
             }
-        };
-        let mut voice = (play.port & 0x07) as usize;
-        if voice >= HUC6280_CHANNELS {
-            voice = 0;
+            if unreadable != 0 {
+                warnings.push(format!(
+                    "{unreadable} HuC6280 DAC stream play(s) point at missing block or bank data; those samples are silent"
+                ));
+            }
         }
-        let mut end = play.stop_sample;
-        if end == 0 && play.length > 0 && play.rate > 0 {
-            end = play.sample
-                + py_round((body.len() as f64 / play.rate as f64) * 44100.0) as i64;
-        }
-        let rate = if play.rate != 0 {
-            play.rate as i32
-        } else {
-            16000
-        };
-        hits.push(Huc6280PcmHit {
-            sample_time: play.sample,
-            end_time: end,
-            sample_index: idx,
-            voice,
-            chip_id: play.chip_id as i32,
-            rate: rate.max(1),
-        });
     }
-    if unreadable != 0 {
-        warnings.push(format!(
-            "{unreadable} HuC6280 DAC stream play(s) point at missing block or bank data; those samples are silent"
-        ));
-    }
+    hits.extend(_collect_direct_dda(vgm, &mut samples, &mut by_data));
     (samples, hits, warnings)
 }
 

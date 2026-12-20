@@ -672,4 +672,61 @@ mod TestHuc6280Pcm {
             .count();
         assert_eq!(pcm_notes, 1);
     }
+
+    #[test]
+    fn test_direct_dda_writes_become_sample_map_note() {
+        // A driver streams 5-bit PCM by toggling enable in DDA mode and
+        // rewriting register 6 at timer rate, the PC Engine equivalent of the
+        // NES $4011 / SSG volume DAC. No DAC-stream block is present.
+        let step = 44100.0 / 7000.0;
+        let mut writes = vec![
+            _w(0, 0x01, 0xFF),
+            _w(0, 0x00, 5),
+            _w(0, 0x05, 0xFF),
+            _w(0, 0x04, 0x5F), // DDA select, channel disabled
+            _w(0, 0x06, 0x00),
+            _w(0, 0x04, 0xDF), // enable + DDA + full volume
+        ];
+        for i in 0..100 {
+            let level = if (i / 8) % 2 == 0 { 31 } else { 0 };
+            writes.push(_w(py_round(i as f64 * step) as i64, 0x06, level));
+        }
+        writes.push(_w(py_round(101.0 * step) as i64, 0x04, 0x00));
+
+        let vgm = _vgm(writes, 3_579_545);
+        let (tones, _offs, _waves, _warn) = collect_huc6280(&vgm);
+        assert!(tones.is_empty());
+        let (samples, hits, warn) = collect_huc6280_pcm(&vgm);
+        assert!(warn.is_empty());
+        assert_eq!(samples.len(), 1);
+        assert_eq!(hits.len(), 1);
+        assert!(samples[0].sample_map);
+        assert!((samples[0].rate - 7000).abs() <= 10);
+        assert_eq!(hits[0].voice, 5);
+        assert!(samples[0].data.len() >= 90);
+        assert_eq!(samples[0].data[0], _dda_to_s8(&[31])[0]);
+        assert_eq!(*samples[0].data.last().unwrap(), _dda_to_s8(&[31])[0]);
+
+        let song = analyze(&vgm, AnalyzeOptions::default()).expect("analyze");
+        assert_eq!(song.huc6280_pcm_count, 1);
+        assert_eq!(song.huc6280_count, 0);
+        let pcm_notes: Vec<_> = song
+            .events
+            .iter()
+            .filter(|e| e.on && e.pcm)
+            .collect();
+        assert_eq!(pcm_notes.len(), 1);
+        assert_eq!(pcm_notes[0].note, 60);
+        let data = write_fur(
+            &song,
+            WriteOptions {
+                include_pcm: true,
+                include_fm: false,
+                ..Default::default()
+            },
+        );
+        let mod_ = parse_fur(&data).expect("parse");
+        assert_eq!(mod_.chips, vec![CHIP_PCE]);
+        assert_eq!(mod_.samples.len(), 1);
+    }
 }
