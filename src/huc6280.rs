@@ -37,6 +37,9 @@
 //! play becomes an 8-bit sample body. Drivers may instead write 0x06 at audio
 //! rate while the channel is enabled (the PCE equivalent of `$4011`); those
 //! writes are resampled into bodies grouped in 120-slot sample-map instruments.
+//! Same-rate direct bodies are also clustered by normalized waveform shape:
+//! fragments reuse the longest matching body and an amplitude-only difference
+//! becomes a per-hit volume scale.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -631,6 +634,17 @@ pub const PCM_MIN_WRITES: usize = 8;
 pub const PCM_SPLIT_GAP: i64 = 2048;
 pub const PCM_MIN_RATE: i32 = 4000;
 pub const PCM_MAX_RATE: i32 = 32000;
+/// Direct-D/A bodies repeat the same hit with resampling jitter and sometimes
+/// at a different scale (driver volume baked into the 5-bit stream). Compare
+/// opening frames after normalizing their mean/RMS, keep the longest body, and
+/// fold the scale ratio into each replayed hit's volume. Furnace interrupts a
+/// longer sample when the next short hit triggers, so the shorter fragment can
+/// safely reuse the longer body.
+pub const PCM_SIMILAR_FRAMES: usize = 4096;
+pub const PCM_SIMILAR_SHIFT: i32 = 8;
+pub const PCM_SIMILAR_STEP: usize = 4;
+pub const PCM_SIMILAR_MAD: f64 = 0.16;
+pub const PCM_SIMILAR_COARSE: usize = 128;
 
 /// One 8-bit body converted from a stream of 5-bit DDA levels.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -868,6 +882,216 @@ fn _close_dda_segment(
             segments.push(seg);
         }
     }
+}
+
+fn _direct_shape_values(data: &[u8]) -> Vec<i32> {
+    data.iter()
+        .map(|&b| {
+            let signed = if b < 128 { b as i32 } else { b as i32 - 256 };
+            signed / 8
+        })
+        .collect()
+}
+
+fn _overlap_at_shift(la: usize, lb: usize, shift: i32) -> usize {
+    if shift >= 0 {
+        la.saturating_sub(shift as usize).min(lb)
+    } else {
+        la.min(lb.saturating_sub((-shift) as usize))
+    }
+}
+
+/// Return (normalized MAD, member/anchor RMS ratio) at one alignment.
+fn _shape_score_at_shift(
+    a: &[i32],
+    b: &[i32],
+    shift: i32,
+    n_used: usize,
+) -> Option<(f64, f64)> {
+    let count = (n_used + PCM_SIMILAR_STEP - 1) / PCM_SIMILAR_STEP;
+    if count == 0 {
+        return None;
+    }
+    let (a_off, b_off) = if shift >= 0 {
+        (shift as usize, 0usize)
+    } else {
+        (0usize, (-shift) as usize)
+    };
+    let mut sum_x: i64 = 0;
+    let mut sum_y: i64 = 0;
+    for k in 0..count {
+        let step = k * PCM_SIMILAR_STEP;
+        sum_x += a[a_off + step] as i64;
+        sum_y += b[b_off + step] as i64;
+    }
+    let ma = sum_x as f64 / count as f64;
+    let mb = sum_y as f64 / count as f64;
+    let mut va = 0.0f64;
+    let mut vb = 0.0f64;
+    for k in 0..count {
+        let step = k * PCM_SIMILAR_STEP;
+        let dx = a[a_off + step] as f64 - ma;
+        let dy = b[b_off + step] as f64 - mb;
+        va += dx * dx;
+        vb += dy * dy;
+    }
+    va /= count as f64;
+    vb /= count as f64;
+    if va < 1e-9 || vb < 1e-9 {
+        if va < 1e-9 && vb < 1e-9 {
+            return Some((0.0, 1.0));
+        }
+        return None;
+    }
+    let rmsa = va.sqrt();
+    let rmsb = vb.sqrt();
+    let mut mad = 0.0f64;
+    for k in 0..count {
+        let step = k * PCM_SIMILAR_STEP;
+        let x = (a[a_off + step] as f64 - ma) / rmsa;
+        let y = (b[b_off + step] as f64 - mb) / rmsb;
+        mad += (x - y).abs();
+    }
+    mad /= count as f64;
+    Some((mad, rmsa / rmsb))
+}
+
+fn _coarse_direct_score(a: &[i32], b: &[i32], limit: usize) -> f64 {
+    let la = a.len();
+    let lb = b.len();
+    let clim = limit.min(PCM_SIMILAR_COARSE);
+    let mut best = 99.0f64;
+    for shift in -PCM_SIMILAR_SHIFT..=PCM_SIMILAR_SHIFT {
+        let n = _overlap_at_shift(la, lb, shift).min(clim);
+        if n <= PCM_SIMILAR_STEP {
+            continue;
+        }
+        if let Some((score, _)) = _shape_score_at_shift(a, b, shift, n) {
+            if score < best {
+                best = score;
+            }
+        }
+    }
+    best
+}
+
+fn _best_direct_similarity(
+    a: &[i32],
+    b: &[i32],
+    limit: usize,
+) -> Option<(f64, f64)> {
+    let la = a.len();
+    let lb = b.len();
+    let short = la.min(lb);
+    let min_overlap = 1.max(short / 2);
+    let mut best: Option<(f64, f64)> = None;
+    for shift in -PCM_SIMILAR_SHIFT..=PCM_SIMILAR_SHIFT {
+        let n = _overlap_at_shift(la, lb, shift).min(limit);
+        if n == 0 || n < min_overlap {
+            continue;
+        }
+        let Some(score) = _shape_score_at_shift(a, b, shift, n) else {
+            continue;
+        };
+        if best.map_or(true, |cur| score.0 < cur.0) {
+            best = Some(score);
+        }
+        if best.is_some_and(|cur| cur.0 <= PCM_SIMILAR_MAD) {
+            break;
+        }
+    }
+    best
+}
+
+fn _share_similar_direct_samples(
+    samples: &mut Vec<Huc6280PcmSample>,
+    hits: &mut Vec<Huc6280PcmHit>,
+    stream_count: usize,
+) {
+    let n_direct = samples.len().saturating_sub(stream_count);
+    if n_direct < 2 {
+        return;
+    }
+    let vals: Vec<Vec<i32>> = samples[stream_count..]
+        .iter()
+        .map(|smp| _direct_shape_values(&smp.data))
+        .collect();
+    let rates: Vec<i32> = samples[stream_count..]
+        .iter()
+        .map(|smp| smp.rate)
+        .collect();
+    let mut order: Vec<usize> = (0..n_direct).collect();
+    order.sort_by(|&a, &b| {
+        vals[b].len().cmp(&vals[a].len()).then(a.cmp(&b))
+    });
+    let mut anchors: Vec<usize> = Vec::new();
+    let mut rep: Vec<usize> = (0..n_direct).collect();
+    let mut gains = vec![1.0f64; n_direct];
+    for &i in &order {
+        let limit = vals[i].len().min(PCM_SIMILAR_FRAMES);
+        let mut matched: Option<usize> = None;
+        let mut info: Option<(f64, f64)> = None;
+        for &anchor in &anchors {
+            if rates[anchor] != rates[i] {
+                continue;
+            }
+            if limit > PCM_SIMILAR_COARSE {
+                let coarse = _coarse_direct_score(&vals[i], &vals[anchor], limit);
+                let cutoff = (PCM_SIMILAR_MAD * 2.0).max(PCM_SIMILAR_MAD + 0.2);
+                if coarse > cutoff {
+                    continue;
+                }
+            }
+            if let Some(score) = _best_direct_similarity(&vals[i], &vals[anchor], limit) {
+                if score.0 <= PCM_SIMILAR_MAD {
+                    matched = Some(anchor);
+                    info = Some(score);
+                    break;
+                }
+            }
+        }
+        if let Some(anchor) = matched {
+            rep[i] = anchor;
+            gains[i] = info.map_or(1.0, |value| value.1);
+        } else {
+            anchors.push(i);
+        }
+    }
+    let mut kept = anchors.clone();
+    kept.sort();
+    if kept.len() == n_direct {
+        return;
+    }
+    let old_len = samples.len();
+    let mut new_index = vec![0usize; n_direct];
+    let mut new_samples: Vec<Huc6280PcmSample> =
+        Vec::with_capacity(stream_count + kept.len());
+    new_samples.extend_from_slice(&samples[..stream_count]);
+    for (pos, &old) in kept.iter().enumerate() {
+        let global = stream_count + pos;
+        new_index[old] = global;
+        let mut smp = samples[stream_count + old].clone();
+        smp.name = format!("HuC6280 PCM {global:02}");
+        new_samples.push(smp);
+    }
+    for hit in hits.iter_mut() {
+        if !hit.sample_map {
+            continue;
+        }
+        let old_idx = hit.sample_index;
+        if old_idx < stream_count || old_idx >= old_len {
+            continue;
+        }
+        let local = old_idx - stream_count;
+        let target = rep[local];
+        hit.sample_index = new_index[target];
+        let gain = gains[local];
+        if gain != 1.0 {
+            let scaled = py_round(hit.vol as f64 * gain) as i32;
+            hit.vol = scaled.clamp(0, 31);
+        }
+    }
+    *samples = new_samples;
 }
 
 fn _collect_direct_dda(
@@ -1129,7 +1353,9 @@ pub fn collect_huc6280_pcm(
             }
         }
     }
+    let stream_count = samples.len();
     hits.extend(_collect_direct_dda(vgm, &mut samples, &mut by_data));
+    _share_similar_direct_samples(&mut samples, &mut hits, stream_count);
     (samples, hits, warnings)
 }
 

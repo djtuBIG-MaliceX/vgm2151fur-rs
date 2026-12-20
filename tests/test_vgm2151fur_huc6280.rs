@@ -729,4 +729,71 @@ mod TestHuc6280Pcm {
         assert_eq!(mod_.chips, vec![CHIP_PCE]);
         assert_eq!(mod_.samples.len(), 1);
     }
+
+    #[test]
+    fn test_similar_direct_dda_bodies_keep_longest_and_scale_volume() {
+        // The same attack can be cut short and/or streamed at half amplitude.
+        // Keep the longer body, map the shorter hit to it, and lower that
+        // hit's volume by the measured amplitude ratio.
+        let step = 44100.0 / 7000.0;
+        let mut writes = vec![
+            _w(0, 0x01, 0xFF),
+            _w(0, 0x00, 5),
+            _w(0, 0x05, 0xFF),
+        ];
+        let mut add_hit = |writes: &mut Vec<ChipWrite>, start: i64, n: usize, amp: u32| {
+            writes.extend([
+                _w(start, 0x04, 0x5F),
+                _w(start, 0x06, 0x00),
+                _w(start, 0x04, 0xDF),
+            ]);
+            for i in 0..n {
+                let level = if (i / 8) % 2 == 0 { 16 + amp } else { 16 - amp };
+                writes.push(_w(
+                    py_round(start as f64 + i as f64 * step) as i64,
+                    0x06,
+                    level,
+                ));
+            }
+            writes.push(_w(
+                py_round(start as f64 + n as f64 * step) as i64,
+                0x04,
+                0x00,
+            ));
+        };
+        add_hit(&mut writes, 0, 200, 12);
+        add_hit(&mut writes, 10_000, 100, 6);
+
+        let vgm = _vgm(writes, 3_579_545);
+        let (samples, hits, warn) = collect_huc6280_pcm(&vgm);
+        assert!(warn.is_empty());
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].data.len() >= 190);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits.iter().map(|h| h.sample_index).collect::<Vec<_>>(),
+            vec![0, 0],
+        );
+        assert_eq!(
+            hits.iter().map(|h| h.vol).collect::<Vec<_>>(),
+            vec![31, 16],
+        );
+
+        let song = analyze(&vgm, AnalyzeOptions::default()).expect("analyze");
+        assert_eq!(song.huc6280_pcm_count, 2);
+        assert_eq!(song.huc6280_pcm_samples.len(), 1);
+        let pcm_notes: Vec<_> = song
+            .events
+            .iter()
+            .filter(|e| e.on && e.pcm)
+            .collect();
+        assert_eq!(
+            pcm_notes.iter().map(|e| e.vol).collect::<Vec<_>>(),
+            vec![31, 16],
+        );
+        assert_eq!(
+            pcm_notes.iter().map(|e| e.note).collect::<Vec<_>>(),
+            vec![60, 60],
+        );
+    }
 }
